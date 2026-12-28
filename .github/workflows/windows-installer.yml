@@ -5,11 +5,11 @@ on:
       version:
         description: 'Version without v'
         required: true
-        default: '1.15.0'
+        default: '1.16.0'
       sha256:
         description: 'SHA-256 of the Windows ZIP'
         required: true
-        default: '4f62d900fef122a566b9d6024fa0ac3202fb70370ef3c50e010f2739979e1a8e'
+        default: '5dfee4f75b1b8dc438a4a72f2080ab2c66f3ba2019c6ae7198ad61d3fd1cc22c'
 permissions:
   contents: write
 concurrency: windows-installer
@@ -53,8 +53,8 @@ jobs:
           const v = process.env.VERSION, p = 'C:/pc/resources/app.asar';
           const meta = JSON.parse(asar.extractFile(p,'package.json'));
           if (meta.version !== v || meta.name !== 'pocket-cataclysm' || meta.appId !== 'com.pocketcataclysm.game') throw Error('Wrong app');
-          for (const file of ['app/main.cjs','app/game.html','node_modules/electron-updater/package.json']) asar.extractFile(p,file);
-          fs.writeFileSync('icon.png',asar.extractFile(p,'app/icon.png'));
+          for (const file of ['app/main.cjs','app/game.html','node_modules/electron-updater/package.json']) asar.extractFile(p,require('node:path').normalize(file));
+          fs.writeFileSync('icon.png',asar.extractFile(p,require('node:path').normalize('app/icon.png')));
           const [owner, repo] = process.env.GH_REPO.split('/');
           const publish = {owner,repo,provider:'github',releaseType:'release'};
           fs.writeFileSync('C:/pc/resources/app-update.yml',yaml.dump({...publish,updaterCacheDirName:'pocket-cataclysm-updater'}));
@@ -72,7 +72,7 @@ jobs:
         run: |
           $exe = "Pocket-Cataclysm-Setup-$env:VERSION.exe"
           7z x "dist/$exe" '-oC:\outer' -y
-          $archive = Get-ChildItem C:\outer -Recurse -Filter app-64.7z | Select-Object -First 1
+          $archive = Get-ChildItem C:\outer -Recurse -Force -Filter app-64.7z | Select-Object -First 1
           if (!$archive) { throw 'Missing x64 payload' }
           7z x $archive.FullName '-oC:\check' -y
           if ($LASTEXITCODE) { throw 'Broken installer' }
