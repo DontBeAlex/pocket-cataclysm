@@ -1,0 +1,104 @@
+name: Windows installer
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version without v'
+        required: true
+        default: '1.15.0'
+      sha256:
+        description: 'SHA-256 of the Windows ZIP'
+        required: true
+        default: '4f62d900fef122a566b9d6024fa0ac3202fb70370ef3c50e010f2739979e1a8e'
+permissions:
+  contents: write
+concurrency: windows-installer
+jobs:
+  package:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ inputs.version }}
+      EXPECTED: ${{ inputs.sha256 }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Verify the portable build
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = $env:VERSION
+          if ($v -notmatch '^\d+\.\d+\.\d+$' -or $env:EXPECTED -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid inputs' }
+          $file = "Pocket-Cataclysm-Windows-$v.zip"
+          $r = gh release view "v$v" --json isPrerelease,assets | ConvertFrom-Json
+          if (!$r.isPrerelease -or $r.assets.name -contains 'latest.yml') { throw 'Use a new prerelease only' }
+          gh release download "v$v" --pattern $file
+          if ($LASTEXITCODE -or (Get-FileHash $file).Hash -ne $env:EXPECTED) { throw 'ZIP checksum mismatch' }
+      - name: Build the one-click installer
+        shell: pwsh
+        run: |
+          $v = $env:VERSION
+          New-Item -ItemType Directory C:\pc | Out-Null
+          tar -xf "Pocket-Cataclysm-Windows-$v.zip" -C C:\pc
+          if ($LASTEXITCODE) { throw 'Extraction failed' }
+          Set-Location C:\pc
+          if (!(Test-Path 'Pocket Cataclysm.exe')) { throw 'Missing app' }
+          Set-Location $env:GITHUB_WORKSPACE
+          '{"name":"pocket-cataclysm","version":"1.0.0","private":true}' | Set-Content package.json
+          npm install --no-audit --no-fund --ignore-scripts --save-exact electron-builder@26.18.0 @electron/asar@3.4.1 js-yaml@4.1.1
+          if ($LASTEXITCODE) { throw 'Build tools unavailable' }
+          @'
+          const fs = require('node:fs'), asar = require('@electron/asar'), yaml = require('js-yaml');
+          const { build, Platform, Arch } = require('electron-builder');
+          const v = process.env.VERSION, p = 'C:/pc/resources/app.asar';
+          const meta = JSON.parse(asar.extractFile(p,'package.json'));
+          if (meta.version !== v || meta.name !== 'pocket-cataclysm' || meta.appId !== 'com.pocketcataclysm.game') throw Error('Wrong app');
+          for (const file of ['app/main.cjs','app/game.html','node_modules/electron-updater/package.json']) asar.extractFile(p,file);
+          fs.writeFileSync('icon.png',asar.extractFile(p,'app/icon.png'));
+          const [owner, repo] = process.env.GH_REPO.split('/');
+          const publish = {owner,repo,provider:'github',releaseType:'release'};
+          fs.writeFileSync('C:/pc/resources/app-update.yml',yaml.dump({...publish,updaterCacheDirName:'pocket-cataclysm-updater'}));
+          fs.rmSync('C:/pc/resources/default_app.asar',{force:true});
+          fs.writeFileSync('package.json',JSON.stringify({...meta,main:'index.js',dependencies:{}}));
+          build({prepackaged:'C:/pc', targets:Platform.WINDOWS.createTarget('nsis',Arch.x64),publish:'never',config:{
+            appId:meta.appId,productName:meta.productName,electronVersion:'45.6.1',publish,
+            win:{icon:'icon.png'},nsis:{oneClick:true,perMachine:false,createDesktopShortcut:true,createStartMenuShortcut:true,deleteAppDataOnUninstall:false,artifactName:'Pocket-Cataclysm-Setup-'+v+'.exe'}
+          }}).catch(e=>{console.error(e);process.exitCode=1});
+          '@ | Set-Content build.cjs
+          node build.cjs
+          if ($LASTEXITCODE) { throw 'NSIS build failed' }
+      - name: Verify installer payload, version and update metadata
+        shell: pwsh
+        run: |
+          $exe = "Pocket-Cataclysm-Setup-$env:VERSION.exe"
+          7z x "dist/$exe" '-oC:\outer' -y
+          $archive = Get-ChildItem C:\outer -Recurse -Filter app-64.7z | Select-Object -First 1
+          if (!$archive) { throw 'Missing x64 payload' }
+          7z x $archive.FullName '-oC:\check' -y
+          if ($LASTEXITCODE) { throw 'Broken installer' }
+          foreach ($f in 'Pocket Cataclysm.exe','resources/app.asar','resources/app-update.yml') {
+            if ((Get-FileHash "C:\check\$f").Hash -ne (Get-FileHash "C:\pc\$f").Hash) { throw "Payload mismatch $f" }
+          }
+          @'
+          const fs=require('node:fs'),yaml=require('js-yaml'),assert=require('node:assert/strict');
+          const v=process.env.VERSION, name='Pocket-Cataclysm-Setup-'+v+'.exe', file='dist/'+name;
+          const m=yaml.load(fs.readFileSync('dist/latest.yml','utf8'));
+          const hash=require('node:crypto').createHash('sha512').update(fs.readFileSync(file)).digest('base64');
+          assert.equal(m.version,v);assert.equal(m.path,name);assert.equal(m.sha512,hash);
+          assert.equal(m.files[0].url,name);assert.equal(m.files[0].sha512,hash);assert.equal(m.files[0].size,fs.statSync(file).size);
+          assert.ok(fs.statSync(file+'.blockmap').size>0);
+          const u=yaml.load(fs.readFileSync('C:/check/resources/app-update.yml','utf8'));
+          assert.equal(u.provider,'github');assert.equal(u.owner+'/'+u.repo,process.env.GH_REPO);assert.equal(u.releaseType,'release');
+          '@ | Set-Content verify.cjs
+          node verify.cjs
+          if ($LASTEXITCODE) { throw 'Metadata mismatch' }
+          Get-FileHash "dist/$exe","dist/$exe.blockmap",dist/latest.yml | Format-List
+      - name: Attach verified assets to the prerelease
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = $env:VERSION
+          $exe = "dist/Pocket-Cataclysm-Setup-$v.exe"
+          if ((gh release view "v$v" --json isPrerelease --jq .isPrerelease) -ne 'true') { throw 'Release changed' }
+          gh release upload "v$v" $exe "$exe.blockmap" dist/latest.yml
